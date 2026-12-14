@@ -33,15 +33,15 @@ BITQUERY_TOKEN=your_token python sniper_checks.py <mint>
 ## Output
 
 ```
-FAIL 4gbAnLGzZcDkHs5K1MDpXeg6F2XFNNZfUPT43bMYv9kj JEPA  mayhem=off creator_coins=0 other_buyers=2 dev=3.42% symbol_repeats=7  751 ms  failed 3,5
-FAIL BRoUCGxakRzvF7oziaGyTftP7TPw5x5d2JDSbDKfpump ULTRA  mayhem=on creator_coins=16 other_buyers=0 dev=0.35% symbol_repeats=35  751 ms  failed 1,2,5
-FAIL 8QmXHzgNPJSLSjij3R173XUhFJYc75ApznRwtpTspump DARK  mayhem=off creator_coins=0 other_buyers=1 dev=31.15% symbol_repeats=2  752 ms  failed 3,4,5
-FAIL CJXNtB7R1vcLCw9uwgSNK2mzN5Whv98yqtpkYjRTpump INTACT  mayhem=off creator_coins=2 other_buyers=4 dev=12.49% symbol_repeats=0  751 ms  failed 3,4
-PASS FKMW1jrDnuskNJRXdaFv9GAdQ5vpf2pyg8PKUjnzpump SLUG  mayhem=off creator_coins=0 other_buyers=0 dev=0.7% symbol_repeats=0  750 ms
-done: 102 coins checked, 3 passed all five, 1.6 MB received
+FAIL 9nydys1j68tfJXP9XKtPQBcRQaBDszTyVMbDrbH6pump HSNOW  mayhem=off creator_coins=9 other_buyers=0 dev=0.0% symbol_repeats=0  752 ms  failed 2
+PASS 5UAQobc6tYVADJuiEo3Kqm8wP1qgrA4AYM5BkP6apump GADI  mayhem=off creator_coins=0 other_buyers=0 dev=0.02% symbol_repeats=0  751 ms
+FAIL AtopZRvZj6XJJ8FHAeZF2efXrBYERHzZNMja2CsEpump cap  mayhem=on creator_coins=123 other_buyers=0 dev=0.24% symbol_repeats=36  751 ms  failed 1,2,5
+FAIL 8YVQkGwDi4KhvfY84JmusDmT4Xqki3BDMr9i7muxpump Moth  mayhem=off creator_coins=0 other_buyers=0 dev=4.27% symbol_repeats=2  750 ms  failed 5
+FAIL 6ZpjEfEbLn3WsYfNmhqyn8353MBJDK2DmnS7LG6Apump Tetris  mayhem=off creator_coins=3 other_buyers=7 dev=12.49% symbol_repeats=0  751 ms  failed 3,4
+done: 80 coins checked, 4 passed all five, 0 revised after a late buy, 1.4 MB received
 ```
 
-Each line is one coin: the verdict, the mint, the symbol, the five values, the time from the create event to the verdict, and the numbers of the checks that failed.
+Each line is one coin: the verdict, the mint, the symbol, the five values, the time from the create event to the verdict, and the numbers of the checks that failed. If a first-block buy reaches the stream after a coin's line was printed, a second line for that coin follows. It starts with `REVISED`.
 
 ## The five checks
 
@@ -67,15 +67,16 @@ result["checks"]    # each check's pass flag and the value behind it
 
 - `--watch` sends one subscription with two feeds: Pump.fun `create` and `create_v2` instructions, and bonding-curve trades whose method starts with `buy`.
 - Buys are kept in memory by block and mint. When a coin's create record arrives, the watcher waits 0.75 seconds, then reads the coin's first-block buys from memory.
+- Each verdict is kept for about a minute. If a first-block buy arrives after the verdict, the watcher judges the coin again and prints a `REVISED` line. That costs no API call.
 - While it waits, one query counts the creator's earlier coins and the earlier coins with the same symbol. The query covers launches older than 25 blocks (about 10 seconds). The watcher's own record of create events covers the 25 blocks after that.
 - `check(mint)` with no stream reads the first-block buys from a query instead. That is right only once the coin is about 5 seconds old, so it waits until then.
 
 ## Four things that break a naive version
 
 1. **A query cannot see the first block yet.** Asked the moment the create record arrived, the query returned the wrong first-block buys for 39 of 40 coins. After 2 seconds it was wrong for 21 of 40, and after 5 seconds for none. The stream had every first-block buy within half a second for 83 of 83 coins.
-2. **First-block buys can trail the create record.** Over 83 new coins, the last first-block buy arrived up to 0.34 seconds after the create record. With a half-second wait, 1 of 26 coins in an earlier run got its dev buy after the verdict. The watcher waits 0.75 seconds. In the final run, 1 coin of 102 still got a dev buy after that wait; raise `SETTLE_SECONDS` to trade speed for it.
+2. **First-block buys can trail the create record.** Over 83 new coins, the last first-block buy arrived up to 0.34 seconds after the create record. With a half-second wait, 1 of 26 coins in an earlier run got its dev buy after the verdict. The watcher waits 0.75 seconds. In a later run, 1 coin of 102 still got a 17% dev buy after that wait. So the watcher keeps listening and prints a `REVISED` line when a first-block buy arrives late. With the wait cut to 0.05 seconds, 7 of 38 coins were revised and every final line matched a later query.
 3. **Symbols carry wildcards.** A symbol such as `34%` or `A_B` turns a case-insensitive match into a pattern. Those symbols are matched exactly.
-4. **The counts trail the chain too.** Asked at launch, the count query missed launches from the seconds before for 2 of 103 coins. The watcher counts the last 25 blocks from its own stream. In the final run, both counts matched a later query for 102 of 102 coins.
+4. **The counts trail the chain too.** Asked at launch, the count query missed launches from the seconds before for 2 of 103 coins. The watcher counts the last 25 blocks from its own stream. In the last two runs, both counts matched a later query for 182 of 182 coins.
 
 ## Limits
 

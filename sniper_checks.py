@@ -201,33 +201,50 @@ def line(result):
         "" if result["pass"] else "  failed " + ",".join(name[0] for name in result["failed"]))
 
 
-async def check_new_coin(create, buys, creates, stats):
+def revise(key, buys, judged, stats):
+    """A first-block buy reached the stream after the verdict: judge the coin again and say so."""
+    create, data, recent, started, old = judged[key]
+    new = verdict(create, data, list(buys[key]), started, recent)
+    judged[key] = (create, data, recent, started, new)
+    if any(new["checks"][name] != old["checks"][name] for name in ("3_no_other_first_buyers", "4_dev_buy_small")):
+        stats["passed"] += new["pass"] - old["pass"]
+        stats["revised"] += 1
+        print("REVISED " + line(new), flush=True)
+
+
+async def check_new_coin(create, buys, creates, judged, stats):
     started = time.time()
     slot = int(create["slot"])
+    key = (create["slot"], create["mint"])
     # Checks 2 and 5: the query lags the chain by a few seconds, so it counts launches older than
     # RECENT_SLOTS blocks and the stream's own record of creates covers the blocks after that.
     counts = asyncio.create_task(asyncio.to_thread(fetch, create, False, str(slot - RECENT_SLOTS)))
     await asyncio.sleep(SETTLE_SECONDS)                                       # checks 3 and 4 need the block's buys
-    first_block = list(buys.get((create["slot"], create["mint"]), []))
+    first_block = list(buys.get(key, []))
     symbol = create["symbol"].strip()
     same = (lambda other: other == symbol) if exact(symbol) else (lambda other: other.lower() == symbol.lower())
     late = [c for c in creates if slot - RECENT_SLOTS <= int(c["slot"]) < slot]
     recent = (sum(c["creator"] == create["creator"] for c in late), sum(same(c["symbol"].strip()) for c in late))
     try:
-        result = verdict(create, await counts, first_block, started, recent)
+        data = await counts
+        result = verdict(create, data, first_block, started, recent)
     except Exception as err:                      # one failed request must not stop the watcher
         print("ERROR %s %s" % (create["mint"], str(err)[:200]), flush=True)
         return
     stats["checked"] += 1
     stats["passed"] += result["pass"]
     print(line(result), flush=True)
+    judged[key] = (create, data, recent, started, result)   # kept so a late buy can revise the verdict
+    if len(buys.get(key, ())) > len(first_block):            # a buy arrived while the query was answering
+        revise(key, buys, judged, stats)
 
 
 async def watch(minutes):
     import websockets
-    stats, tasks, stop_at = {"checked": 0, "passed": 0, "bytes": 0}, set(), time.time() + minutes * 60
+    stats, tasks, stop_at = {"checked": 0, "passed": 0, "revised": 0, "bytes": 0}, set(), time.time() + minutes * 60
     buys = {}                                     # (slot, mint) -> [(signer, tokens)]
     creates = []                                  # create records from the last minute
+    judged = {}                                   # (slot, mint) -> the verdict already printed, and its inputs
     while time.time() < stop_at:
         try:
             async with websockets.connect(WS_URL + token(), subprotocols=["graphql-ws"], max_size=None) as ws:
@@ -240,17 +257,23 @@ async def watch(minutes):
                     if msg.get("type") in ("error", "connection_error"):
                         sys.exit("stream refused: " + json.dumps(msg)[:500])
                     data = ((msg.get("payload") or {}).get("data") or {}).get("Solana") or {}
+                    late = set()
                     for buy in data.get("buys") or []:
                         key = (str(buy["Block"]["Slot"]), buy["Trade"]["Buy"]["Currency"]["MintAddress"])
                         buys.setdefault(key, []).append((buy["Transaction"]["Signer"], float(buy["Trade"]["Buy"]["Amount"])))
+                        if key in judged:
+                            late.add(key)
+                    for key in late:              # first-block buys that came after the verdict
+                        revise(key, buys, judged, stats)
                     for row in data.get("creates") or []:
                         create = parse_create(row)
                         creates.append(create)
-                        task = asyncio.create_task(check_new_coin(create, buys, creates, stats))
+                        task = asyncio.create_task(check_new_coin(create, buys, creates, judged, stats))
                         tasks.add(task)
                         task.add_done_callback(tasks.discard)
-                        for key in [k for k in buys if int(k[0]) < int(create["slot"]) - 150]:
-                            del buys[key]         # forget buys from blocks about a minute old
+                        for held in (buys, judged):   # forget blocks about a minute old
+                            for key in [k for k in held if int(k[0]) < int(create["slot"]) - 150]:
+                                del held[key]
                         creates[:] = [c for c in creates if int(c["slot"]) >= int(create["slot"]) - 150]
         except websockets.InvalidStatus as err:   # the server refused the connection, usually a bad token
             sys.exit("stream refused (HTTP %s): check BITQUERY_TOKEN" % err.response.status_code)
@@ -259,8 +282,8 @@ async def watch(minutes):
             await asyncio.sleep(2)
     if tasks:
         await asyncio.wait(tasks, timeout=30)
-    print("done: %d coins checked, %d passed all five, %.1f MB received" % (
-        stats["checked"], stats["passed"], stats["bytes"] / 1e6))
+    print("done: %d coins checked, %d passed all five, %d revised after a late buy, %.1f MB received" % (
+        stats["checked"], stats["passed"], stats["revised"], stats["bytes"] / 1e6))
 
 
 if __name__ == "__main__":
